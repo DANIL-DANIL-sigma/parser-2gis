@@ -1,3 +1,9 @@
+"""
+Тесты для основного парсера 2GIS.
+
+Проверяют интеграционное тестирование парсера с различными форматами вывода.
+"""
+
 import csv
 import json
 import os
@@ -9,29 +15,30 @@ from parser_2gis import main as parser_main
 
 
 def check_csv_result(result_path, num_records):
-    """Check CSV output.
+    """Проверка CSV вывода.
 
     Args:
-        file_path: Path to CSV table.
-        num_records: Expected number of records.
+        result_path: Путь к CSV файлу.
+        num_records: Ожидаемое количество записей.
     """
     with open(result_path, 'r', encoding='utf-8-sig', errors='replace') as f:
         reader = csv.reader(f)
-        assert len(list(reader)) == num_records + 1  # `num_records` + header
+        assert len(list(reader)) == num_records + 1  # num_records + заголовок
 
 
 def check_json_result(result_path, num_records):
-    """Check JSON output.
+    """Проверка JSON вывода.
 
     Args:
-        file_path: Path to JSON file.
-        num_records: Expected number of records.
+        result_path: Путь к JSON файлу.
+        num_records: Ожидаемое количество записей.
     """
     with open(result_path, 'r', encoding='utf-8-sig', errors='replace') as f:
         doc = json.load(f)
         assert len(doc) == num_records
 
 
+# Тестовые данные: формат и функция проверки
 testdata = [
     ['csv', check_csv_result],
     ['json', check_json_result],
@@ -39,13 +46,16 @@ testdata = [
 
 
 @pytest.mark.parametrize('format, result_checker', testdata)
+@pytest.mark.requires_network
+@pytest.mark.requires_chrome
 def test_parser(monkeypatch, format, result_checker, num_records=5):
-    """Parse TOP `num_records` entries and check result file.
+    """Парсинг TOP `num_records` записей и проверка результирующего файла.
 
     Args:
-        format: Result format (`csv` or `json`).
-        result_checker: Function that checks parsed result.
-        num_records: Number of records to be parsed.
+        monkeypatch: pytest fixture для замены атрибутов.
+        format: Формат результата ('csv' или 'json').
+        result_checker: Функция проверки результата.
+        num_records: Количество записей для парсинга.
     """
     with monkeypatch.context() as m, TemporaryDirectory() as tmpdir:
         result_path = os.path.join(tmpdir, f'output.{format}')
@@ -59,9 +69,9 @@ def test_parser(monkeypatch, format, result_checker, num_records=5):
             '--chrome.headless', 'yes',
         ])
 
-        # Run parser on a popular query
-        # that gotta have at least `num_records` records.
+        # Запускаем парсер на популярном запросе,
+        # который должен иметь как минимум num_records записей.
         parser_main()
 
-        # Check parsed results
+        # Проверяем результат парсинга
         result_checker(result_path, num_records)

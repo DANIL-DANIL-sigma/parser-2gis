@@ -3,19 +3,125 @@ from __future__ import annotations
 import base64
 import queue
 import re
+import socket
 import threading
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
+import time
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import pychrome
-import requests
-from requests.exceptions import RequestException
+import requests  # type: ignore[import-untyped]
+from requests.exceptions import RequestException  # type: ignore[import-untyped]
 from websocket import WebSocketException
 
 from ..common import wait_until_finished
+from ..logger import logger
 from .browser import ChromeBrowser
 from .dom import DOMNode
 from .exceptions import ChromeException
 from .patches import patch_all
+
+# Константа задержки запуска Chrome для стабильного подключения
+# Оптимизация: адаптивная задержка вместо фиксированной
+CHROME_STARTUP_DELAY = 1.0  # Уменьшено с 1.5 для более быстрого старта
+
+# Максимальная длина JavaScript кода для предотвращения DoS атак
+MAX_JS_CODE_LENGTH = 5_000_000  # 5MB лимит
+
+# Оптимизация: скомпилированные regex паттерны для проверки портов
+_PORT_CHECK_PATTERN = re.compile(r'^http://127\.0\.0\.1:(\d+)$')
+
+# Паттерн для обнаружения потенциально опасных конструкций в JS
+# Оптимизация: скомпилированные паттерны вместо компиляции при каждом вызове
+_DANGEROUS_JS_PATTERNS = [
+    (re.compile(r'\beval\s*\('), 'eval() запрещён'),
+    (re.compile(r'(?<![\w])Function\s*\('), 'конструктор Function запрещён'),
+    (re.compile(r'\bsetTimeout\s*\([^,]*,\s*["\']'), 'setTimeout с строковым кодом запрещён'),
+    (re.compile(r'\bsetInterval\s*\([^,]*,\s*["\']'), 'setInterval с строковым кодом запрещён'),
+    (re.compile(r'\bdocument\.write\s*\('), 'document.write() запрещён'),
+    (re.compile(r'\.innerHTML\s*='), 'прямая установка innerHTML запрещена'),
+    (re.compile(r'\.outerHTML\s*='), 'прямая установка outerHTML запрещена'),
+]
+
+# Кэш для проверки доступности портов
+# Оптимизация: снижение количества повторных проверок одного порта
+_port_cache: Dict[int, Tuple[bool, float]] = {}
+_PORT_CACHE_TTL = 2.0  # Время жизни кэша порта в секундах
+
+
+def _validate_js_code(code: str, max_length: int = MAX_JS_CODE_LENGTH) -> tuple[bool, str]:
+    """Валидирует JavaScript код на безопасность.
+
+    Args:
+        code: JavaScript код для валидации.
+        max_length: Максимальная допустимая длина кода.
+
+    Returns:
+        Кортеж (is_valid, error_message):
+        - is_valid: True если код безопасен, False иначе
+        - error_message: Сообщение об ошибке или пустая строка
+
+    Примечание:
+        Проверки включают:
+        - Проверка на None и пустую строку
+        - Проверка максимальной длины
+        - Проверка типа данных
+        - Обнаружение опасных паттернов (eval, Function, document.write)
+    """
+    # Проверка на None
+    if code is None:
+        return False, "JavaScript код не может быть None"
+
+    # Проверка типа
+    if not isinstance(code, str):
+        return False, f"JavaScript код должен быть строкой, получен {type(code).__name__}"
+
+    # Проверка на пустую строку
+    if not code.strip():
+        return False, "JavaScript код не может быть пустым"
+
+    # Проверка максимальной длины
+    if len(code) > max_length:
+        return False, f"JavaScript код превышает максимальную длину ({len(code)} > {max_length} символов)"
+
+    # Проверка на опасные паттерны с использованием скомпилированных regex
+    for pattern, description in _DANGEROUS_JS_PATTERNS:
+        if pattern.search(code):
+            return False, f"Обнаружен опасный паттерн в JavaScript коде: {description}"
+
+    return True, ""
+
+
+def _sanitize_js_string(value: str) -> str:
+    """Санитизирует строку для безопасного использования в JavaScript.
+
+    Args:
+        value: Исходная строка.
+
+    Returns:
+        Санитизированная строка с экранированными специальными символами.
+
+    Примечание:
+        Экранирует следующие символы:
+        - Обратные кавычки (`)
+        - Обратные слеши (\\)
+        - Доллар ($) для предотвращения инъекций в template literals
+    """
+    if not isinstance(value, str):
+        value = str(value)
+
+    # Экранируем обратные слеши в первую очередь
+    value = value.replace('\\', '\\\\')
+    # Экранируем обратные кавычки
+    value = value.replace('`', '\\`')
+    # Экранируем доллар для предотвращения инъекций
+    value = value.replace('$', '\\$')
+    # Экранируем кавычки
+    value = value.replace("'", "\\'")
+    value = value.replace('"', '\\"')
+
+    return value
+
 
 if TYPE_CHECKING:
     from .options import ChromeOptions
@@ -23,371 +129,981 @@ if TYPE_CHECKING:
     Request = Dict[str, Any]
     Response = Dict[str, Any]
 
-# Apply all custom patches
+
+def _validate_remote_port(port: Any) -> int:
+    """Валидирует remote_port как integer в допустимом диапазоне.
+
+    Args:
+        port: Значение порта для валидации.
+
+    Returns:
+        Валидный номер порта.
+
+    Raises:
+        ValueError: Если порт некорректен.
+
+    Примечание:
+        - Проверяется тип (не bool, только int)
+        - Проверяется диапазон 1024-65535
+        - Исключаются зарезервированные порты
+    """
+    # Явная проверка на bool, так как bool является подклассом int
+    if isinstance(port, bool):
+        raise ValueError(
+            f"remote_port не должен быть bool, получен {type(port).__name__}"
+        )
+
+    if not isinstance(port, int):
+        raise ValueError(
+            f"remote_port должен быть integer, получен {type(port).__name__}"
+        )
+
+    # Проверка диапазона портов
+    if port < 1024:
+        raise ValueError(
+            f"remote_port должен быть >= 1024 (зарезервированные порты), получен {port}"
+        )
+
+    if port > 65535:
+        raise ValueError(f"remote_port должен быть <= 65535, получен {port}")
+
+    return port
+
+
+def _check_port_available(port: int, timeout: float = 0.5, retries: int = 2) -> bool:
+    """Проверяет доступность порта для подключения.
+    
+    Оптимизация:
+    - Кэширование результатов проверки для снижения повторных проверок
+    - Переиспользование socket объекта
+
+    Args:
+        port: Номер порта для проверки.
+        timeout: Таймаут проверки в секундах.
+        retries: Количество повторных проверок для снижения race condition.
+
+    Returns:
+        True если порт доступен для подключения, False иначе.
+    """
+    current_time = time.time()
+    
+    # Проверяем кэш порта
+    if port in _port_cache:
+        cached_result, cached_time = _port_cache[port]
+        if current_time - cached_time < _PORT_CACHE_TTL:
+            return cached_result
+    
+    # Проверка порта с переиспользованием socket
+    result = True  # По умолчанию порт свободен
+    
+    for attempt in range(retries):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            connect_result = sock.connect_ex(("127.0.0.1", port))
+            # Если порт занят (result == 0), возвращаем False немедленно
+            if connect_result == 0:
+                result = False
+                break
+            # Небольшая задержка между проверками
+            if attempt < retries - 1:
+                time.sleep(0.1)
+        except Exception as e:
+            logger.debug("Ошибка при проверке порта %d: %s", port, e)
+            result = False
+            break
+        finally:
+            sock.close()
+    
+    # Кэшируем результат
+    _port_cache[port] = (result, current_time)
+    
+    # Очищаем старые записи кэша
+    _cleanup_port_cache()
+    
+    return result
+
+
+def _cleanup_port_cache() -> None:
+    """Очищает старые записи из кэша портов."""
+    current_time = time.time()
+    expired_ports = [
+        port for port, (_, cached_time) in _port_cache.items()
+        if current_time - cached_time > _PORT_CACHE_TTL * 2
+    ]
+    for port in expired_ports:
+        del _port_cache[port]
+
+
+# Применяем все пользовательские патчи
 patch_all()
 
 
 class ChromeRemote:
-    """Wrapper for Chrome DevTools Protocol Interface.
+    """Обёртка для Chrome DevTools Protocol Interface.
 
     Args:
-        chrome_options: ChromeOptions parameters.
-        response_patterns: Response URL patterns to capture.
+        chrome_options: Параметры ChromeOptions.
+        response_patterns: Паттерны URL ответов для перехвата.
     """
-    def __init__(self, chrome_options: ChromeOptions, response_patterns: list[str]) -> None:
+
+    def __init__(
+        self, chrome_options: ChromeOptions, response_patterns: list[str]
+    ) -> None:
         self._chrome_options: ChromeOptions = chrome_options
-        self._chrome_browser: ChromeBrowser
-        self._chrome_interface: pychrome.Browser
-        self._chrome_tab: pychrome.Tab
+        self._chrome_browser: Optional[ChromeBrowser] = None
+        self._chrome_interface: Optional[pychrome.Browser] = None
+        self._chrome_tab: Optional[pychrome.Tab] = None
+        self._dev_url: Optional[str] = None
         self._response_patterns: list[str] = response_patterns
-        self._response_queues: dict[str, queue.Queue[Response]] = {x: queue.Queue() for x in response_patterns}
+        self._response_queues: dict[str, queue.Queue[Response]] = {
+            x: queue.Queue() for x in response_patterns
+        }
         self._requests: dict[str, Request] = {}  # _requests[request_id] = <Request>
         self._requests_lock = threading.Lock()
 
-    @wait_until_finished(timeout=60)
+    @wait_until_finished(timeout=300)
     def _connect_interface(self) -> bool:
-        """Establish connection to Chrome and open new tab.
+        """Устанавливает соединение с Chrome и открывает новую вкладку.
 
         Returns:
-            `True` on success, `False` on failure.
+            `True` при успехе, `False` при неудаче.
+
+        Примечание:
+            Функция детально логирует все ошибки подключения для отладки.
+            Перед подключением проверяется доступность порта.
+            Выполняется до 3 попыток подключения.
+            При ошибке после создания вкладки выполняется очистка ресурсов.
+        """
+        max_attempts = 3
+        attempt_delay = 2.0
+
+        for attempt in range(max_attempts):
+            try:
+                # Извлекаем порт из dev_url для проверки
+                # Проверяем, что dev_url не None перед использованием
+                if self._dev_url is None:
+                    logger.error("dev_url не установлен при подключении")
+                    return False
+                port = int(self._dev_url.split(":")[-1])
+
+                # Проверка доступности порта перед подключением
+                if not _check_port_available(port, timeout=1.0):
+                    logger.warning(
+                        "Порт %d недоступен при подключении к DevTools (попытка %d/%d)",
+                        port,
+                        attempt + 1,
+                        max_attempts,
+                    )
+                    if attempt < max_attempts - 1:
+                        time.sleep(attempt_delay)
+                        continue
+                    return False
+
+                logger.debug(
+                    "Подключение к Chrome DevTools Protocol по адресу: %s",
+                    self._dev_url,
+                )
+                self._chrome_interface = pychrome.Browser(url=self._dev_url)
+
+                logger.debug("Создание вкладки через _create_tab()...")
+                self._chrome_tab = self._create_tab()
+
+                logger.debug("Запуск вкладки...")
+                self._chrome_tab.start()
+
+                # Проверка работоспособности соединения после подключения
+                if not self._verify_connection():
+                    logger.warning("Проверка соединения не пройдена, повторная попытка")
+                    self._cleanup_interface()
+                    if attempt < max_attempts - 1:
+                        time.sleep(attempt_delay)
+                        continue
+                    logger.error("Все попытки подключения исчерпаны (проверка соединения не пройдена)")
+                    return False
+
+                logger.info("Успешное подключение к Chrome DevTools Protocol")
+                return True
+
+            except RequestException as e:
+                # Ошибки HTTP/сети
+                logger.error(
+                    "Ошибка сети при подключении к Chrome DevTools Protocol (%s): %s",
+                    self._dev_url,
+                    e,
+                )
+                # Очистка ресурсов при ошибке
+                self._cleanup_interface()
+                if attempt < max_attempts - 1:
+                    time.sleep(attempt_delay)
+                continue
+
+            except WebSocketException as e:
+                # Ошибки WebSocket соединения
+                logger.error(
+                    "Ошибка WebSocket при подключении к Chrome DevTools Protocol (%s): %s",
+                    self._dev_url,
+                    e,
+                )
+                # Очистка ресурсов при ошибке
+                self._cleanup_interface()
+                if attempt < max_attempts - 1:
+                    time.sleep(attempt_delay)
+                continue
+
+            except ChromeException as e:
+                # Специфичные ошибки Chrome
+                logger.error(
+                    "Ошибка Chrome при подключению к DevTools Protocol (%s): %s",
+                    self._dev_url,
+                    e,
+                )
+                # Очистка ресурсов при ошибке
+                self._cleanup_interface()
+                if attempt < max_attempts - 1:
+                    time.sleep(attempt_delay)
+                continue
+
+            except Exception as e:
+                # Любые другие непредвиденные ошибки
+                logger.error(
+                    "Непредвиденная ошибка при подключении к Chrome DevTools Protocol (%s): %s",
+                    self._dev_url,
+                    e,
+                    exc_info=True,
+                )
+                # Очистка ресурсов при ошибке
+                self._cleanup_interface()
+                if attempt < max_attempts - 1:
+                    time.sleep(attempt_delay)
+                continue
+
+        # Все попытки исчерпаны
+        logger.error("Все %d попыток подключения исчерпаны", max_attempts)
+        return False
+
+    def _cleanup_interface(self) -> None:
+        """Очищает ресурсы Chrome interface при ошибке.
+
+        Примечание:
+            Метод безопасно закрывает вкладку и интерфейс,
+            игнорируя любые ошибки для предотвращения утечек ресурсов.
         """
         try:
-            self._chrome_interface = pychrome.Browser(url=self._dev_url)
-            self._chrome_tab = self._create_tab()
-            self._chrome_tab.start()
-            return True
-        except (RequestException, WebSocketException):
+            if self._chrome_tab is not None:
+                try:
+                    if self._chrome_tab.status == pychrome.Tab.status_started:
+                        self._chrome_tab.stop()
+                    # Закрываем вкладку через API
+                    if self._dev_url:
+                        requests.put(
+                            "%s/json/close/%s" % (self._dev_url, self._chrome_tab.id),
+                            timeout=5,
+                        )
+                except Exception as e:
+                    logger.debug("Ошибка при очистке вкладки: %s", e)
+                finally:
+                    self._chrome_tab = None
+
+            if self._chrome_interface is not None:
+                try:
+                    self._chrome_interface.close()
+                except Exception as e:
+                    logger.debug("Ошибка при закрытии интерфейса: %s", e)
+                finally:
+                    self._chrome_interface = None
+
+        except Exception as e:
+            logger.warning("Непредвиденная ошибка при очистке ресурсов: %s", e)
+
+    def _verify_connection(self) -> bool:
+        """Проверяет работоспособность соединения с Chrome.
+
+        Returns:
+            True если соединение работоспособно, False иначе.
+
+        Примечание:
+            Метод выполняет простой JavaScript запрос для проверки
+            работоспособности соединения с вкладкой.
+        """
+        try:
+            # Проверяем, что вкладка существует
+            if self._chrome_tab is None:
+                logger.error("Chrome tab не инициализирован при проверке соединения")
+                return False
+
+            # Выполняем простой JavaScript запрос
+            result = self._chrome_tab.Runtime.evaluate(
+                expression="1+1",
+                returnByValue=True,
+                timeout=5000,  # 5 секунд таймаут
+            )
+
+            # Проверяем результат
+            if result and result.get("result", {}).get("value") == 2:
+                logger.debug("Проверка соединения пройдена")
+                return True
+            else:
+                logger.warning("Проверка соединения вернула неожиданный результат: %s", result)
+                return False
+
+        except Exception as e:
+            logger.warning("Ошибка при проверке соединения: %s", e)
             return False
 
     def start(self) -> None:
-        """Open browser, create new tab, setup remote interface."""
-        # Open browser
-        self._chrome_browser = ChromeBrowser(self._chrome_options)
-        self._dev_url = f'http://127.0.0.1:{self._chrome_browser.remote_port}'
+        """Открывает браузер, создаёт новую вкладку, настраивает удалённый интерфейс.
+        
+        Оптимизация:
+        - Адаптивная задержка вместо фиксированной
+        - Уменьшенное количество проверок порта
 
-        # Connect browser with CDP
-        self._connect_interface()
-        self._setup_tab()
-        self._init_tab_monitor()
+        Raises:
+            ChromeException: Если не удалось подключиться к Chrome.
+        """
+        try:
+            # Открываем браузер
+            self._chrome_browser = ChromeBrowser(self._chrome_options)
+
+            # Валидируем порт перед использованием
+            remote_port = _validate_remote_port(self._chrome_browser.remote_port)
+            self._dev_url = f"http://127.0.0.1:{remote_port}"
+
+            # Оптимизация: адаптивная задержка для запуска Chrome
+            # Начинаем с меньшей задержки и увеличиваем при необходимости
+            startup_delay = CHROME_STARTUP_DELAY
+            max_startup_attempts = 3
+            
+            for attempt in range(max_startup_attempts):
+                logger.debug("Ожидание запуска Chrome (%.1f сек, попытка %d)...", startup_delay, attempt + 1)
+                time.sleep(startup_delay)
+                
+                # Проверяем доступность порта
+                if _check_port_available(remote_port, timeout=1.0, retries=1):
+                    logger.debug("Порт %d доступен для подключения", remote_port)
+                    break
+                
+                # Увеличиваем задержку для следующей попытки
+                startup_delay = min(startup_delay * 1.5, 3.0)
+            else:
+                raise ChromeException(
+                    f"Порт {remote_port} недоступен после {max_startup_attempts} попыток. "
+                    "Возможно, Chrome не запустился."
+                )
+
+            # Подключаем браузер к CDP с проверкой результата
+            if not self._connect_interface():
+                raise ChromeException("Не удалось подключиться к Chrome DevTools Protocol")
+
+            self._setup_tab()
+            self._init_tab_monitor()
+
+        except Exception:
+            # При любой ошибке закрываем браузер для предотвращения утечки ресурсов
+            if self._chrome_browser:
+                logger.warning("Закрытие браузера из-за ошибки при запуске")
+                self._chrome_browser.close()
+            raise
 
     def _create_tab(self) -> pychrome.Tab:
-        """Create Chrome Tab."""
-        resp = requests.put('%s/json/new' % (self._dev_url), json=True)         
-        return pychrome.Tab(**resp.json())
+        """Создаёт Chrome-вкладку с повторными попытками.
+
+        Returns:
+            Новый экземпляр pychrome.Tab.
+
+        Raises:
+            ChromeException: Если не удалось создать вкладку после всех попыток.
+
+        Примечание:
+            - Выполняется до 10 попыток создания вкладки
+            - Задержка между попытками: 1.5 секунды
+            - Увеличенный timeout для каждой попытки: 60 секунд
+            - Детальное логирование для отладки
+        """
+        max_attempts = 10
+        delay_seconds = 1.5
+
+        for attempt in range(max_attempts):
+            try:
+                logger.debug(
+                    "Попытка %d/%d: создание вкладки...", attempt + 1, max_attempts
+                )
+                # requests.put не принимает параметр json=True, используем данные запроса
+                resp = requests.put(
+                    "%s/json/new" % (self._dev_url),
+                    json={},  # Пустой JSON для создания вкладки
+                    timeout=60,  # Увеличенный timeout для стабильности
+                )
+                resp.raise_for_status()
+                logger.debug("Вкладка успешно создана")
+                return pychrome.Tab(**resp.json())
+
+            except (RequestException, ValueError, KeyError) as e:
+                if attempt < max_attempts - 1:
+                    logger.warning(
+                        "Не удалось создать вкладку (попытка %d): %s. Повторная попытка через %.1f сек...",
+                        attempt + 1,
+                        e,
+                        delay_seconds,
+                    )
+                    time.sleep(delay_seconds)
+                else:
+                    raise ChromeException(
+                        f"Не удалось создать вкладку после {max_attempts} попыток: {e}"
+                    )
+
+        raise ChromeException("Не удалось создать вкладку")
 
     def _close_tab(self, tab: pychrome.Tab) -> None:
-        """Close Chrome Tab."""
+        """Закрывает Chrome-вкладку."""
         if tab.status == pychrome.Tab.status_started:
             tab.stop()
-        requests.put('%s/json/close/%s' % (self._dev_url, tab.id))
+        requests.put("%s/json/close/%s" % (self._dev_url, tab.id))
 
     def _setup_tab(self) -> None:
-        """Hide webdriver, enable requests/response interception, fix UA."""
-        # Fix user agent for headless browser
-        original_useragent = self.execute_script('navigator.userAgent')
-        fixed_useragent = original_useragent.replace('Headless', '')
+        """Скрывает следы webdriver, включает перехват запросов/ответов, исправляет UA.
+
+        Примечание:
+            Метод устанавливает пользовательский агент, скрывает признаки webdriver
+            и настраивает перехват сетевых запросов для последующей обработки.
+        """
+        # Проверяем, что вкладка существует
+        if self._chrome_tab is None:
+            logger.error("Chrome tab не инициализирован в _setup_tab")
+            return
+
+        # Исправляем user agent для headless браузера
+        original_useragent = self.execute_script("navigator.userAgent")
+
+        # Проверяем успешность получения user agent
+        if original_useragent:
+            fixed_useragent = original_useragent.replace("Headless", "")
+        else:
+            # Запасной вариант: стандартный user agent Chrome
+            fixed_useragent = (
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            )
+            logger.warning(
+                "Не удалось получить user agent, используется запасной вариант"
+            )
+
         self._chrome_tab.Network.setUserAgentOverride(userAgent=fixed_useragent)
 
-        # Hide webdriver traces
-        self.add_start_script(r'''
+        # Скрываем следы webdriver
+        self.add_start_script(r"""
             Object.defineProperty(navigator, 'webdriver', {
                 get: () => undefined
             })
-        ''')
-
-        # def requestPaused(**kwargs):
-        #     """Modify outgoing headers."""
-        #     def headers_contain(name):
-        #         return any(x for x in headers.keys() if x.lower() == name)
-
-        #     request_id = kwargs['requestId']
-        #     headers = kwargs['request']['headers']
-
-        #     if not headers_contain('referer'):
-        #         headers['referer'] = 'https://google.com'
-        #         request_headers = [dict(name=k, value=v) for k, v in headers.items()]
-        #         self._chrome_tab.Fetch.continueRequest(requestId=request_id, headers=request_headers)
-        #     else:
-        #         self._chrome_tab.Fetch.continueRequest(requestId=request_id)
+        """)
 
         def responseReceived(**kwargs) -> None:
-            """Gather responses."""
-            response = kwargs.pop('response')
-            response['meta'] = kwargs
-            request_id = kwargs['requestId']
-            resource_type = kwargs.get('type')
+            """Собирает ответы."""
+            # Извлекаем response до изменения kwargs
+            response = kwargs["response"]
+            request_id = kwargs["requestId"]
+            resource_type = kwargs.get("type")
 
-            # Skip preflights
-            if resource_type == 'Preflight':
+            # Сохраняем метаданные ответа
+            response["meta"] = {k: v for k, v in kwargs.items() if k != "response"}
+
+            # Пропускаем preflight запросы
+            if resource_type == "Preflight":
                 return
 
-            # Add response
+            # Добавляем ответ атомарно под блокировкой
             with self._requests_lock:
                 if request_id in self._requests:
                     request = self._requests[request_id]
-                    response['request'] = request
-                    request['response'] = response
+                    response["request"] = request
+                    request["response"] = response
 
-            # If response is desired, put it in the queue
-            for pattern in self._response_patterns:
-                if re.match(pattern, response['url']):
-                    self._response_queues[pattern].put(response)
+                    # Помещаем ответ в очередь атомарно, чтобы избежать гонки
+                    for pattern in self._response_patterns:
+                        if re.match(pattern, response["url"]):
+                            self._response_queues[pattern].put(response)
 
         def loadingFailed(**kwargs) -> None:
-            error_text = kwargs.get('errorText')
-            blocked_reason = kwargs.get('blockedReason')
-            status_text = ''
+            """Обрабатывает неудачные загрузки запросов."""
+            error_text = kwargs.get("errorText")
+            blocked_reason = kwargs.get("blockedReason")
+            status_text = ""
 
             if error_text:
-                status_text = 'error: %s' % error_text
+                status_text = f"error: {error_text}"
             if blocked_reason:
                 if status_text:
-                    status_text += ', '
-                status_text += 'blocked_reason: %s' % blocked_reason
+                    status_text += ", "
+                status_text += f"blocked_reason: {blocked_reason}"
 
-            request_id = kwargs.get('requestId')
+            request_id = kwargs.get("requestId")
             response = {
-                'status': -1,
-                'statusText': status_text,
+                "status": -1,
+                "statusText": status_text,
             }
 
-            # Add response
-            request_url = None
+            # Унифицированный паттерн блокировки: всё под одним локом
             with self._requests_lock:
                 if request_id in self._requests:
                     request = self._requests[request_id]
-                    response['request'] = request
-                    request['response'] = response
-                    request_url = request['url']
+                    response["request"] = request
+                    request["response"] = response
+                    request_url = request["url"]
 
-            if request_url:
-                # If response is desired, put it in the queue
-                for pattern in self._response_patterns:
-                    if re.match(pattern, request_url):
-                        self._response_queues[pattern].put(response)
+                    # Если ответ нужен, помещаем его в очередь атомарно
+                    if request_url:
+                        for pattern in self._response_patterns:
+                            if re.match(pattern, request_url):
+                                self._response_queues[pattern].put(response)
 
         def requestWillBeSent(**kwargs) -> None:
-            request = kwargs.pop('request')
-            request['meta'] = kwargs
-            request_id = kwargs['requestId']
-            resource_type = kwargs.get('type')
+            request = kwargs.pop("request")
+            request["meta"] = kwargs
+            request_id = kwargs["requestId"]
+            resource_type = kwargs.get("type")
 
-            # Skip preflights
-            if resource_type == 'Preflight':
+            # Пропускаем preflight запросы
+            if resource_type == "Preflight":
                 return
 
-            # Add request
+            # Добавляем запрос
             with self._requests_lock:
                 self._requests[request_id] = request
 
         self._chrome_tab.Network.responseReceived = responseReceived
         self._chrome_tab.Network.loadingFailed = loadingFailed
         self._chrome_tab.Network.requestWillBeSent = requestWillBeSent
-        # self._chrome_tab.Fetch.requestPaused = requestPaused
 
         self._chrome_tab.Network.enable()
         self._chrome_tab.DOM.enable()
         self._chrome_tab.Page.enable()
         self._chrome_tab.Runtime.enable()
         self._chrome_tab.Log.enable()
-        # self._chrome_tab.Fetch.enable()
 
     def _init_tab_monitor(self) -> None:
-        """Monitor Chrome tab health."""
-        tab_detached = False
+        """Мониторит здоровье вкладки Chrome.
+        
+        Оптимизация:
+        - Увеличенный интервал опроса для снижения нагрузки
+        - Пропуск проверок при активном использовании вкладки
+        """
+        # Проверяем, что вкладка существует
+        if self._chrome_tab is None:
+            logger.error("Chrome tab не инициализирован в _init_tab_monitor")
+            return
+        if self._dev_url is None:
+            logger.error("dev_url не установлен в _init_tab_monitor")
+            return
+
+        # Используем threading.Event для потокобезопасного флага
+        tab_detached = threading.Event()
+        
+        # Оптимизация: увеличенный интервал мониторинга
+        MONITOR_INTERVAL = 2.0  # Увеличено с 0.5 до 2.0 секунд
 
         def monitor_tab() -> None:
-            """V8 OOM could crash Chrome's tab and keep websocket functional
-            like nothing bad happened, so we better monitor tabs index page
-            and check if our tab is still alive."""
+            """Мониторинг вкладки с оптимизированным интервалом."""
+            if self._chrome_tab is None:
+                return
+                
+            last_check_time = 0
+            
             while not self._chrome_tab._stopped.is_set():
-                try:
-                    ret = requests.get('%s/json' % self._dev_url, json=True)
-                    if not any(x['id'] == self._chrome_tab.id for x in ret.json()):
-                        nonlocal tab_detached
-                        tab_detached = True
-                        self._chrome_tab._stopped.set()
-
-                    self._chrome_tab._stopped.wait(0.5)
-                except ConnectionError:
-                    break
+                current_time = time.time()
+                
+                # Проверяем вкладку только если прошло достаточно времени
+                if current_time - last_check_time >= MONITOR_INTERVAL:
+                    try:
+                        ret = requests.get("%s/json" % self._dev_url, timeout=3)
+                        tab_found = any(
+                            x["id"] == self._chrome_tab.id for x in ret.json()
+                        )
+                        if not tab_found:
+                            tab_detached.set()
+                            self._chrome_tab._stopped.set()
+                        last_check_time = current_time
+                    except (ConnectionError, RequestException, TimeoutError):
+                        break
+                    except Exception:
+                        # Ловим любые неожиданные исключения
+                        pass
+                
+                # Ждём следующего интервала
+                self._chrome_tab._stopped.wait(MONITOR_INTERVAL)
 
         self._ping_thread = threading.Thread(target=monitor_tab, daemon=True)
         self._ping_thread.start()
 
-        def get_send_with_reraise() -> Callable[..., Any]:
-            """Re-raise "Tab has been stopped" instead of `UserAbortException` in
-            case of tab detach detected."""
-            original_send = self._chrome_tab._send
+        # Устанавливаем обёртку для отправки с повторным выбросом исключения
+        if self._chrome_tab is None:
+            return
+        original_send = self._chrome_tab._send
 
-            def wrapped_send(*args, **kwargs) -> Any:
-                try:
-                    return original_send(*args, **kwargs)
-                except pychrome.UserAbortException:
-                    if tab_detached:
-                        raise pychrome.RuntimeException('Tab has been stopped')
-                    else:
-                        raise
-            return wrapped_send
+        def wrapped_send(*args, **kwargs) -> Any:
+            try:
+                return original_send(*args, **kwargs)
+            except pychrome.UserAbortException:
+                if tab_detached.is_set():
+                    raise pychrome.RuntimeException("Вкладка была остановлена")
+                else:
+                    raise
 
-        self._chrome_tab._send = get_send_with_reraise()
+        self._chrome_tab._send = wrapped_send
 
-    def navigate(self, url: str, referer: str = '', timeout: int = 60) -> None:
-        """Navigate to URL.
+    def navigate(self, url: str, referer: str = "", timeout: int = 300) -> None:
+        """Переходит по URL.
 
         Args:
-            referer: Set referer header.
-            timeout: Wait timeout.
+            url: URL для навигации.
+            referer: Установить заголовок referer.
+            timeout: Таймаут ожидания в секундах (по умолчанию 5 минут).
 
-        Returns:
-            None on success, error message on failure.
+        Raises:
+            ChromeException: При ошибке навигации.
         """
-        ret = self._chrome_tab.Page.navigate(url=url, _timeout=timeout, referrer=referer)
-        error_message = ret.get('errorText', None)
-        if error_message:
-            raise ChromeException(error_message)
+        if self._chrome_tab is None:
+            logger.error("Chrome tab не инициализирован в navigate")
+            return
+        try:
+            ret = self._chrome_tab.Page.navigate(
+                url=url, _timeout=timeout, referrer=referer
+            )
+            error_message = ret.get("errorText", None)
+            if error_message:
+                raise ChromeException(error_message)
+        except Exception as e:
+            logger.error("Ошибка навигации по URL %s: %s", url, e)
+            raise
 
-    @wait_until_finished(timeout=30, throw_exception=False)
-    def wait_response(self, response_pattern: str) -> Response | None:
-        """Wait for specified response with pre-defined pattern.
+    @wait_until_finished(timeout=300, throw_exception=False)
+    def wait_response(self, response_pattern: str) -> Optional[Response]:
+        """Ждёт указанный ответ с предопределённым паттерном.
 
         Args:
-            response_pattern: Response URL pattern.
+            response_pattern: Паттерн URL ответа.
 
         Returns:
-            Response or None in case of timeout.
+            Ответ или None в случае таймаута (5 минут) или ошибки.
         """
         try:
+            if self._chrome_tab is None:
+                logger.warning("Chrome tab не инициализирован")
+                return None
+
             if self._chrome_tab._stopped.is_set():
-                raise pychrome.RuntimeException('Tab has been stopped')
+                logger.warning("Вкладка Chrome была остановлена")
+                return None
+
             return self._response_queues[response_pattern].get(block=False)
         except queue.Empty:
             return None
+        except KeyError:
+            logger.warning("Неизвестный паттерн ответа: %s", response_pattern)
+            return None
+        except Exception as e:
+            logger.error("Ошибка при ожидании ответа: %s", e)
+            return None
 
     def clear_requests(self) -> None:
-        """Clear all collected responses."""
+        """Очищает все собранные запросы и очереди ответов."""
         with self._requests_lock:
             self._requests = {}
+        # Очищаем очереди ответов для предотвращения утечки памяти
+        for pattern_queue in self._response_queues.values():
+            while not pattern_queue.empty():
+                try:
+                    pattern_queue.get_nowait()
+                except queue.Empty:
+                    break
 
-    @wait_until_finished(timeout=15, throw_exception=False)
+    @wait_until_finished(timeout=60, throw_exception=False)
     def get_response_body(self, response: Response) -> str:
-        """Get response body.
+        """Получает тело ответа.
 
         Args:
-            response: Response.
-        """
-        try:
-            request_id = response['meta']['requestId']
-            response_data = self._chrome_tab.call_method('Network.getResponseBody',
-                                                         requestId=request_id)
-            if response_data['base64Encoded']:
-                response_data['body'] = base64.b64decode(response_data['body']).decode('utf-8')
+            response: Ответ.
 
-            response_body = response_data['body']
-            response['body'] = response_body
+        Returns:
+            Тело ответа или пустую строку при ошибке.
+
+        Примечание:
+            Функция гарантирует очистку временных данных для предотвращения утечки памяти.
+        """
+        # Проверяем, что вкладка существует
+        if self._chrome_tab is None:
+            logger.error("Chrome tab не инициализирован в get_response_body")
+            return ""
+
+        response_data: Optional[Dict[str, Any]] = None
+        response_body: str = ""
+
+        try:
+            # Проверяем наличие необходимых полей
+            if "meta" not in response:
+                logger.warning("Отсутствует поле meta в response")
+                return ""
+
+            if "requestId" not in response["meta"]:
+                logger.warning("Отсутствует поле requestId в response.meta")
+                return ""
+
+            request_id = response["meta"]["requestId"]
+
+            # Получаем тело ответа
+            response_data = self._chrome_tab.call_method(
+                "Network.getResponseBody", requestId=request_id
+            )
+
+            if not response_data:
+                logger.debug("Тело ответа пустое для requestId: %s", request_id)
+                return ""
+
+            # Декодируем base64 если необходимо
+            if response_data.get("base64Encoded"):
+                try:
+                    encoded_body = response_data.get("body", "")
+                    if encoded_body:
+                        decoded_bytes = base64.b64decode(encoded_body)
+                        response_body = decoded_bytes.decode("utf-8")
+                    else:
+                        response_body = ""
+                except (UnicodeDecodeError, ValueError) as decode_error:
+                    logger.warning(
+                        "Ошибка декодирования тела ответа (requestId: %s): %s",
+                        request_id,
+                        decode_error,
+                    )
+                    response_body = ""
+            else:
+                response_body = response_data.get("body", "")
+
+            # Сохраняем тело в response для удобства
+            response["body"] = response_body
             return response_body
-        except pychrome.CallMethodException:
-            # Nothing, response body not found
-            return ''
+
+        except pychrome.CallMethodException as e:
+            # Ошибка вызова метода CDP
+            logger.debug("CallMethodException при получении тела ответа: %s", e)
+            return ""
+
+        except KeyError as e:
+            # Отсутствует необходимое поле
+            logger.warning(
+                "Отсутствует поле в response при получении тела ответа: %s", e
+            )
+            return ""
+
+        except Exception as e:
+            # Любая другая ошибка
+            logger.warning("Непредвиденная ошибка при получении тела ответа: %s", e)
+            return ""
+
+        finally:
+            # Гарантированная очистка временных данных для предотвращения утечки памяти
+            if response_data is not None:
+                # Явно удаляем большие данные из памяти
+                response_data.pop("body", None)
+                # Обнуляем ссылку для помощи сборщику мусора
+                response_data = None
 
     @wait_until_finished(timeout=None, throw_exception=False)
-    def get_responses(self) -> list[Response]:
-        """Get gathered responses."""
-        with self._requests_lock:
-            return [x['response'] for x in self._requests.values() if 'response' in x]
+    def get_responses(self) -> List[Response]:
+        """Получает собранные ответы.
 
-    def get_requests(self) -> list[Request]:
-        """Get recorded requests."""
+        Returns:
+            Список всех ответов с полем 'response'.
+        """
+        with self._requests_lock:
+            return [x["response"] for x in self._requests.values() if "response" in x]
+
+    def get_requests(self) -> List[Request]:
+        """Получает записанные запросы.
+
+        Returns:
+            Список всех записанных запросов.
+        """
         with self._requests_lock:
             return [*self._requests.values()]
 
     def get_document(self, full: bool = True) -> DOMNode:
-        """Get Document DOM tree.
+        """Получает DOM-дерево документа.
 
         Args:
-            full: Flag wether to return full DOM or only root.
+            full: Флаг, возвращать полное DOM или только корень.
 
         Returns:
-            Root DOM node.
+            Корневой DOM-узел.
         """
+        if self._chrome_tab is None:
+            logger.error("Chrome tab не инициализирован в get_document")
+            # Возвращаем пустой DOMNode как fallback, используя алиасы полей pydantic
+            return DOMNode(
+                nodeId=0,
+                backendNodeId=0,
+                nodeType=0,
+                nodeName="",
+                localName="",
+                nodeValue="",
+            )
         tree = self._chrome_tab.DOM.getDocument(depth=-1 if full else 1)
-        return DOMNode(**tree['root'])
+        return DOMNode(**tree["root"])
 
     def add_start_script(self, source: str) -> None:
-        """Add script that evaluates on every new page.
+        """Добавляет скрипт, выполняющийся на каждой новой странице.
 
         Args:
-            source: Text of the script.
+            source: Текст скрипта.
+
+        Raises:
+            ValueError: Если скрипт не прошёл валидацию безопасности.
+
+        Примечание безопасности:
+            Перед выполнением скрипт проходит проверку на:
+            - Тип данных (должен быть строкой)
+            - Максимальную длину
+            - Наличие опасных паттернов (eval, Function, document.write)
         """
+        if self._chrome_tab is None:
+            logger.error("Chrome tab не инициализирован в add_start_script")
+            return
+
+        # Валидация скрипта на безопасность
+        is_valid, error_msg = _validate_js_code(source)
+        if not is_valid:
+            logger.error("Валидация скрипта не пройдена: %s", error_msg)
+            raise ValueError(f"Небезопасный JavaScript код: {error_msg}")
+
         self._chrome_tab.Page.addScriptToEvaluateOnNewDocument(source=source)
 
-    def add_blocked_requests(self, urls: list[str]) -> bool:
-        """Block unwanted requests.
+    def add_blocked_requests(self, urls: List[str]) -> bool:
+        """Блокирует нежелательные запросы.
 
         Args:
-            urls: URL patterns to block. Wildcards ('*') are allowed.
+            urls: Шаблоны URL для блокировки. Поддерживаются подстановочные знаки ('*').
 
         Returns:
-            `True` on success, `False` on failure.
+            `True` при успехе, `False` при неудаче.
         """
+        if self._chrome_tab is None:
+            logger.error("Chrome tab не инициализирован в add_blocked_requests")
+            return False
         try:
             self._chrome_tab.Network.setBlockedURLs(urls=urls)
             return True
         except pychrome.CallMethodException:
-            # Oops! Looks like an old browser, pass
+            # Похоже, старая версия браузера, пропускаем
             return False
 
     def execute_script(self, expression: str) -> Any:
-        """Execute script.
+        """Выполняет скрипт.
 
         Args:
-            expression: Text of the expression.
+            expression: Текст выражения.
 
         Returns:
-            Result value.
+            Значение результата или None при ошибке.
+
+        Raises:
+            ValueError: Если выражение не прошло валидацию безопасности.
+
+        Примечание безопасности:
+            Перед выполнением выражение проходит проверку на:
+            - Тип данных (должен быть строкой)
+            - Максимальную длину
+            - Наличие опасных паттернов (eval, Function, document.write)
         """
-        eval_result = self._chrome_tab.Runtime.evaluate(expression=expression,
-                                                        returnByValue=True)
-        return eval_result['result'].get('value', None)
+        if self._chrome_tab is None:
+            logger.error("Chrome tab не инициализирован в execute_script")
+            return None
+
+        # Валидация выражения на безопасность
+        is_valid, error_msg = _validate_js_code(expression)
+        if not is_valid:
+            logger.error("Валидация выражения не пройдена: %s", error_msg)
+            raise ValueError(f"Небезопасный JavaScript код: {error_msg}")
+
+        try:
+            eval_result = self._chrome_tab.Runtime.evaluate(
+                expression=expression, returnByValue=True
+            )
+            return eval_result["result"].get("value", None)
+        except Exception as e:
+            logger.warning("Ошибка при выполнении скрипта: %s", e)
+            return None
 
     def perform_click(self, dom_node: DOMNode, timeout: Optional[int] = None) -> None:
-        """Perform mouse click on DOM node.
+        """Выполняет клик мыши на DOM-узле.
 
         Args:
-            dom_node: DOMNode element.
+            dom_node: Элемент DOMNode.
+            timeout: Таймаут операции в секундах (опционально).
         """
-        resolved_node = self._chrome_tab.DOM.resolveNode(backendNodeId=dom_node.backend_id, _timeout=timeout)
-        object_id = resolved_node['object']['objectId']
-        self._chrome_tab.Runtime.callFunctionOn(objectId=object_id, functionDeclaration='''
-            (function() { this.scrollIntoView({ block: "center",  behavior: "instant" }); this.click(); })
-        ''')
+        if self._chrome_tab is None:
+            logger.error("Chrome tab не инициализирован в perform_click")
+            return
+        try:
+            resolved_node = self._chrome_tab.DOM.resolveNode(
+                backendNodeId=dom_node.backend_id, _timeout=timeout
+            )
+            object_id = resolved_node["object"]["objectId"]
+            self._chrome_tab.Runtime.callFunctionOn(
+                objectId=object_id,
+                functionDeclaration="""
+                    (function() {
+                        this.scrollIntoView({ block: "center", behavior: "instant" });
+                        this.click();
+                    })
+                """,
+            )
+        except Exception as e:
+            logger.error("Ошибка при выполнении клика: %s", e)
 
-    def wait(self, timeout: float | None = None) -> None:
-        """Idle for `timeout` seconds."""
+    def wait(self, timeout: Optional[float] = None) -> None:
+        """Ожидает указанное время.
+
+        Args:
+            timeout: Время ожидания в секундах.
+        """
+        if self._chrome_tab is None:
+            logger.error("Chrome tab не инициализирован в wait")
+            return
         self._chrome_tab.wait(timeout)
 
     def stop(self) -> None:
-        """Close browser, disconnect interface."""
-        # Close tab and browser
-        if self._chrome_tab:
-            try:
-                self._close_tab(self._chrome_tab)
-            except (pychrome.RuntimeException, RequestException):
-                pass
+        """Закрывает браузер, отключает интерфейс.
 
-        if self._chrome_browser:
-            self._chrome_browser.close()
+        Примечание:
+            Функция гарантирует очистку всех ресурсов даже при ошибках.
+        """
+        try:
+            # Закрываем вкладку
+            if self._chrome_tab is not None:
+                try:
+                    self._close_tab(self._chrome_tab)
+                except (pychrome.RuntimeException, RequestException) as e:
+                    logger.debug("Ошибка при закрытии вкладки: %s", e)
 
-        self.clear_requests()
-        self._response_queues = {}
+            # Закрываем браузер
+            if self._chrome_browser is not None:
+                try:
+                    self._chrome_browser.close()
+                except Exception as e:
+                    logger.debug("Ошибка при закрытии браузера: %s", e)
+
+            # Очищаем запросы и очереди
+            self.clear_requests()
+            self._response_queues = {}
+
+        except Exception as e:
+            logger.error("Непредвиденная ошибка при остановке ChromeRemote: %s", e)
 
     def __enter__(self) -> ChromeRemote:
         self.start()
         return self
 
-    def __exit__(self, *exc_info) -> None:
+    def __exit__(self, *exc_info: Any) -> None:
         self.stop()
 
     def __repr__(self) -> str:
         classname = self.__class__.__name__
-        return f'{classname}(options={self._chrome_options!r}, response_patterns={self._response_patterns!r})'
+        return f"{classname}(options={self._chrome_options!r}, response_patterns={self._response_patterns!r})"

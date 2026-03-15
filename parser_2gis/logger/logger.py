@@ -10,15 +10,12 @@ if TYPE_CHECKING:
     import queue
 
 
-# Set third-party loggers level to error
-logging.getLogger('urllib3').setLevel(logging.ERROR)
-logging.getLogger('pychrome').setLevel(logging.FATAL)
-warnings.filterwarnings(
-    action='ignore',
-    module='pychrome'
-)
+# Устанавливаем уровень логирования для сторонних библиотек
+logging.getLogger("urllib3").setLevel(logging.ERROR)
+logging.getLogger("pychrome").setLevel(logging.ERROR)
+warnings.filterwarnings(action="ignore", module="pychrome")
 
-_LOGGER_NAME = 'parser-2gis'
+_LOGGER_NAME = "parser-2gis"
 
 
 class QueueHandler(logging.Handler):
@@ -31,13 +28,14 @@ class QueueHandler(logging.Handler):
         self._log_queue.put(log_message)
 
 
-def setup_gui_logger(log_queue: queue.Queue[tuple[str, str]],
-                     options: LogOptions) -> None:
-    """Add queue handler to existing logger so it would
-    emmit logs to the specified queue.
+def setup_gui_logger(
+    log_queue: queue.Queue[tuple[str, str]], options: LogOptions
+) -> None:
+    """Добавляет обработчик очереди к существующему логгеру, чтобы он
+    отправлял логи в указанную очередь.
 
     Args:
-        log_queue: Queue to put logging messages into.
+        log_queue: Очередь для размещения сообщений логирования.
     """
     formatter = logging.Formatter(options.gui_format, options.gui_datefmt)
     queue_handler = QueueHandler(log_queue)
@@ -46,10 +44,10 @@ def setup_gui_logger(log_queue: queue.Queue[tuple[str, str]],
 
 
 def setup_cli_logger(options: LogOptions) -> None:
-    """Setup CLI logger from config.
+    """Настраивает CLI логгер из конфигурации.
 
     Args:
-        options: Log options.
+        options: Опции логирования.
     """
     setup_logger(
         options.level,
@@ -59,12 +57,12 @@ def setup_cli_logger(options: LogOptions) -> None:
 
 
 def setup_logger(level: str, fmt: str, datefmt: str) -> None:
-    """Setup logger.
+    """Настраивает логгер.
 
     Args:
-        level: logger level.
-        fmt: format string in percent style.
-        datefmt: date format string.
+        level: Уровень логгера.
+        fmt: Строка формата в процентном стиле.
+        datefmt: Строка формата даты.
     """
     if not logger.handlers:
         handler = logging.StreamHandler()
@@ -76,3 +74,81 @@ def setup_logger(level: str, fmt: str, datefmt: str) -> None:
 
 
 logger = logging.getLogger(_LOGGER_NAME)
+Logger = logging.Logger
+
+
+def log_parser_start(
+    version: str,
+    urls_count: int,
+    output_path: str,
+    format: str,
+    config_summary: dict | None = None,
+) -> None:
+    """
+    Логирует запуск парсера с подробной информацией.
+
+    Args:
+        version: Версия парсера.
+        urls_count: Количество URL для парсинга.
+        output_path: Путь к выходному файлу.
+        format: Формат выходного файла.
+        config_summary: Краткая сводка конфигурации.
+    """
+    from .visual_logger import print_header, print_config, Emoji
+
+    # Заголовок
+    print_header(
+        f"{Emoji.START} Parser2GIS запущен",
+        subtitle=f"Версия: {version}",
+    )
+
+    # Основная информация
+    main_info = {
+        "URL для парсинга": str(urls_count),
+        "Выходной файл": output_path,
+        "Формат": format.upper(),
+    }
+    print_config("📋 Основная информация", main_info)
+
+    # Конфигурация браузера
+    if config_summary:
+        if "chrome" in config_summary:
+            print_config("🌐 Браузер", config_summary["chrome"])
+
+        if "parser" in config_summary:
+            print_config("🔎 Парсер", config_summary["parser"])
+
+        if "writer" in config_summary:
+            print_config("📄 Writer", config_summary["writer"])
+
+
+def log_parser_finish(
+    success: bool = True,
+    stats: dict | None = None,
+    duration: str | None = None,
+) -> None:
+    """
+    Логирует завершение парсера.
+
+    Args:
+        success: Успешно ли завершено.
+        stats: Статистика работы.
+        duration: Продолжительность работы.
+    """
+    from .visual_logger import print_header, print_stats, print_success, print_error, Emoji
+
+    emoji = Emoji.SUCCESS if success else Emoji.ERROR
+    title = f"{emoji} Парсинг завершён"
+
+    if success:
+        print_success("Парсинг успешно завершён!")
+    else:
+        print_error("Парсинг завершён с ошибками")
+
+    # Статистика
+    if stats:
+        if duration:
+            stats["Время работы"] = duration
+        print_stats(stats, title="📊 Итоговая статистика")
+
+    print_header(title)

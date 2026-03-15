@@ -5,80 +5,102 @@ import functools
 import os
 import pathlib
 
-from .common import running_mac, running_windows
+# Константа для максимальной длины пути
+MAX_PATH_LENGTH = 1024
 
 
 def data_path() -> pathlib.Path:
-    """Get package's data path."""
-    if '_MEIPASS2' in os.environ:
-        here = os.environ['_MEIPASS2']
+    """Получает путь к данным пакета."""
+    if "_MEIPASS2" in os.environ:
+        here = os.environ["_MEIPASS2"]
     else:
         here = os.path.dirname(os.path.abspath(__file__))
 
-    path = os.path.join(here, 'data')
+    path = os.path.join(here, "data")
     return pathlib.Path(path)
 
 
 def user_path(is_config: bool = True) -> pathlib.Path:
-    """Get user path depending on running OS.
+    """Получает пользовательский путь для Linux Ubuntu.
 
-    Note:
-        Possible path location depending on running OS:
-        * Unix: ~/.config/parser-2gis or ~/.local/share/parser-2gis (depends on `is_config` flag)
-        * Mac: ~/Library/Application Support/parser-2gis/
-        * Win: C:\\Users\\%USERPROFILE%\\AppData\\Local\\parser-2gis
+    Примечание:
+        Расположение пути для Linux Ubuntu:
+        * ~/.config/parser-2gis (для конфигурации)
+        * ~/.local/share/parser-2gis (для данных)
+
+    Args:
+        is_config: Если True, возвращает путь к конфигурации, иначе к данным.
+
+    Returns:
+        Путь к пользовательской директории.
     """
-    if running_windows():
-        import ctypes
-
-        CSIDL_LOCAL_APPDATA = 28
-        buf = ctypes.create_unicode_buffer(1024)
-        ctypes.windll.shell32.SHGetFolderPathW(None, CSIDL_LOCAL_APPDATA, None, 0, buf)  # type: ignore
-        path = buf.value
-    elif running_mac():
-        path = os.path.expanduser('~/Library/Application Support')
+    if is_config:
+        path = os.getenv("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
     else:
-        if is_config:
-            path = os.getenv('XDG_CONFIG_HOME', os.path.expanduser('~/.config'))
-        else:
-            path = os.getenv('XDG_DATA_HOME', os.path.expanduser('~/.local/share'))
+        path = os.getenv("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
 
-    path = os.path.join(path, 'parser-2gis')
+    path = os.path.join(path, "parser-2gis")
     return pathlib.Path(path)
 
 
 @functools.lru_cache()
 def image_path(basename: str, ext: str | None = None) -> str:
-    """Get image `basename`.`ext`.
-    Extension is ignored if `ext` set to `None`.
+    """Получает путь к изображению `basename`.`ext`.
+    Расширение игнорируется, если `ext` установлен в `None`.
 
     Args:
-        basename: Image basename.
-        ext: Image extension.
+        basename: Базовое имя изображения.
+        ext: Расширение изображения (опционально).
 
     Returns:
-        Image path.
-    """
-    images_dir = data_path() / 'images'
-    for img_name in os.listdir(images_dir):
-        img_basename, img_ext = os.path.splitext(img_name)
-        if img_basename == basename and (ext is None or img_ext == f'.{ext}'):
-            return os.path.abspath(images_dir / img_name)
+        Абсолютный путь к изображению.
 
-    raise FileNotFoundError(f'Изображение {basename} не найдено')
+    Raises:
+        ValueError: Если basename содержит недопустимые символы.
+        FileNotFoundError: Если изображение не найдено.
+    """
+    # Валидация basename для предотвращения directory traversal
+    if "/" in basename or "\\" in basename or ".." in basename:
+        raise ValueError(f"Недопустимое имя файла: {basename}")
+
+    images_dir = data_path() / "images"
+
+    # Оптимизированный поиск: сразу формируем ожидаемое имя файла
+    if ext is not None:
+        img_name = f"{basename}.{ext}"
+        img_path = images_dir / img_name
+        if img_path.exists():
+            return os.path.abspath(img_path)
+        raise FileNotFoundError(f"Изображение {basename}.{ext} не найдено")
+    else:
+        # Если расширение не указано, ищем любой файл с таким basename
+        for img_name in os.listdir(images_dir):
+            img_basename, img_ext = os.path.splitext(img_name)
+            if img_basename == basename:
+                return os.path.abspath(images_dir / img_name)
+        raise FileNotFoundError(f"Изображение {basename} не найдено")
 
 
 @functools.lru_cache()
 def image_data(basename: str, ext: str | None = None) -> bytes:
-    """Get image data `basename`.`ext`.
-    Extension is ignored if `ext` set to `None`.
+    """Получает данные изображения `basename`.`ext`.
+    Расширение игнорируется, если `ext` установлен в `None`.
 
     Args:
-        basename: Image basename.
-        ext: Image extension.
+        basename: Базовое имя изображения.
+        ext: Расширение изображения (опционально).
 
     Returns:
-        Image data.
+        Данные изображения в кодировке base64.
+
+    Raises:
+        FileNotFoundError: Если изображение не найдено.
+        IOError: Если файл не может быть прочитан.
     """
-    with open(image_path(basename, ext), 'rb') as f_img:
-        return base64.b64encode(f_img.read())
+    img_path = image_path(basename, ext)
+    try:
+        with open(img_path, "rb") as f_img:
+            return base64.b64encode(f_img.read())
+    except (IOError, OSError):
+        # Файл не может быть прочитан - ошибка логируется и пробрасывается дальше
+        raise

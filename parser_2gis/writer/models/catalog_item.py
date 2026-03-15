@@ -4,6 +4,7 @@ from typing import List, Optional
 
 from pydantic import BaseModel
 
+from ...logger import logger
 from .address import Address
 from .adm_div_item import AdmDivItem
 from .contact_group import ContactGroup
@@ -16,6 +17,31 @@ from .schedule import Schedule
 
 
 class CatalogItem(BaseModel):
+    """Модель элемента каталога (филиала организации).
+
+    Атрибуты:
+        id: Уникальный идентификатор филиала организации (например "141265769336625_f91d4H3777058262347790J0e8g28765").
+        address: Адрес объекта.
+        address_comment: Уточнение о местоположении филиала по указанному адресу (например "офис 413").
+        address_name: Представление поля address в виде одной строки (например "Димитрова проспект, 7").
+        adm_div: Принадлежность к административной территории.
+        city_alias: Алиас города, в котором находится объект (например "perm").
+        contact_groups: Контакты филиала.
+        locale: Текущая локаль для региона (например "ru_RU").
+        name: Полное собственное название филиала или название организации (например "Солнышко, кафе").
+        name_ex: Расширенное название филиала.
+        reviews: Отзывы.
+        org: Организация.
+        point: Координаты точки поиска, заданные в системе координат WGS84 в формате lon, lat.
+        region_id: Уникальный идентификатор проекта.
+        segment_id: Уникальный идентификатор сегмента.
+        rubrics: Рубрики филиала.
+        schedule: Время работы.
+        timezone_offset: Смещение таймзоны в минутах относительно UTC0 (например "420").
+        type: Тип объекта.
+        is_deleted: Признак удаленного объекта.
+    """
+
     # Уникальный идентификатор филиала организации (например "141265769336625_f91d4H3777058262347790J0e8g28765")
     id: str
 
@@ -78,14 +104,32 @@ class CatalogItem(BaseModel):
 
     @property
     def url(self) -> str:
-        return 'https://2gis.com/firm/%s' % self.id.split('_')[0]
+        return "https://2gis.com/firm/%s" % self.id.split("_")[0]
 
     @property
     def timezone(self) -> str | None:
+        """Возвращает строковое представление часового пояса.
+
+        Returns:
+            Строка формата '+HH:MM' или '-HH:MM', или None если offset не установлен.
+
+        Примечание:
+            Проверяет корректность диапазона offset (-12 до +14 часов).
+            Возвращает None для некорректных значений.
+        """
         if self.timezone_offset is None:
             return None
-        sign = '-' if self.timezone_offset < 0 else '+'
+
+        # Проверка корректности диапазона (-12 до +14 часов в минутах: -720 до +840)
+        if self.timezone_offset < -720 or self.timezone_offset > 840:
+            logger.warning(
+                "Некорректное значение timezone_offset: %d (ожидалось от -720 до 840)",
+                self.timezone_offset,
+            )
+            return None
+
+        sign = "-" if self.timezone_offset < 0 else "+"
         minutes = abs(self.timezone_offset)
         h = minutes // 60
         m = minutes % 60
-        return '{}{:02d}:{:02d}'.format(sign, h, m)
+        return f"{sign}{h:02d}:{m:02d}"

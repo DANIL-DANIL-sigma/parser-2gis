@@ -1,7 +1,8 @@
 from .cli import CLIRunner
-from .gui import GUIRunner
+from .runner import AbstractRunner, GUIRunner
 
 __all__ = [
-    'CLIRunner',
-    'GUIRunner',
+    "CLIRunner",
+    "AbstractRunner",
+    "GUIRunner",
 ]

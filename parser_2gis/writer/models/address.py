@@ -6,6 +6,16 @@ from pydantic import BaseModel
 
 
 class Address(BaseModel):
+    """Модель адреса.
+
+    Атрибуты:
+        building_id: Уникальный идентификатор дома, к которому относится данный адрес.
+        building_name: Название здания (в адресе для филиалов).
+        building_code: Уникальный почтовый код здания.
+        postcode: Почтовый индекс.
+        makani: Makani адрес объекта (применяется в странах Ближнего Востока).
+    """
+
     # Уникальный идентификатор дома, к которому относится данный адрес
     building_id: Optional[str] = None
 
@@ -18,5 +28,5 @@ class Address(BaseModel):
     # Почтовый индекс
     postcode: Optional[str] = None
 
-    # Makani адрес объекта
+    # Makani адрес объекта (применяется в странах Ближнего Востока)
     makani: Optional[str] = None

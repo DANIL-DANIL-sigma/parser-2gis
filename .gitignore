@@ -1,9 +1,29 @@
+# Виртуальные окружения
 venv/
+.venv/
+
+# Python
 __pycache__/
 dist/
-.vscode/
+build/
 *.egg-info/
 .pytest_cache/
-build/
 .tox/
 .mypy_cache/
+
+# IDE
+.vscode/
+
+# Логи
+*.log
+
+# Временные файлы
+*.tmp
+*.bak
+
+# Конфигурационные файлы с инструкциями (не коммитить)
+QWEN.md
+KODA.md
+
+# Переменные окружения с секретами
+.env

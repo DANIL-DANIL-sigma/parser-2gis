@@ -2,45 +2,68 @@ from __future__ import annotations
 
 import codecs
 
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field
+
+try:
+    from pydantic import field_validator  # type: ignore[attr-defined]
+
+    PYDANTIC_V2 = True
+except ImportError:
+    from pydantic import validator
+
+    PYDANTIC_V2 = False
 
 
 class CSVOptions(BaseModel):
-    """Represent all possible options for CSV Writer.
+    """Опции для CSV Writer.
 
-    Attributes:
-        add_rubrics: Whether to add rubrics to csv or not.
-        add_comments: Add comments to complex columns (phones, emails, etc.)
-            with extra info, business hours.
-        columns_per_entity: Number of columns for a result with multiple possible values.
-        remove_empty_columns: Remove empty columns after parsing process finished.
-        remove_duplicates: Remove duplicates after parsing process finished.
-        join_char: Char for joining complex values.
+    Атрибуты:
+        add_rubrics: Добавлять колонку "Рубрики".
+        add_comments: Добавлять комментарии к сложным колонкам (телефоны, email и т.д.).
+        columns_per_entity: Количество колонок для множественных значений.
+        remove_empty_columns: Удалять пустые колонки после парсинга.
+        remove_duplicates: Удалять дубликаты после парсинга.
+        join_char: Разделитель для комплексных значений.
     """
+
     add_rubrics: bool = True
     add_comments: bool = True
     columns_per_entity: int = Field(3, gt=0, le=5)
     remove_empty_columns: bool = True
     remove_duplicates: bool = True
-    join_char: str = '; '
+    join_char: str = "; "
 
 
 class WriterOptions(BaseModel):
-    """Represent all possible options for File Writer.
+    """Опции для File Writer.
 
-    Attributes:
-       encoding: Encoding of output document.
-       verbose: Echo to stdout parsing item's name.
+    Атрибуты:
+       encoding: Кодировка выходного файла.
+       verbose: Выводить названия элементов парсинга.
     """
-    encoding: str = 'utf-8-sig'
-    verbose: bool = True
-    csv: CSVOptions = CSVOptions()
 
-    @validator('encoding')
-    def encoding_exists(cls, v: str) -> str:
-        """Determine if `encoding` exists."""
+    encoding: str = "utf-8-sig"
+    verbose: bool = True
+    csv: CSVOptions = CSVOptions(columns_per_entity=3)
+
+    @staticmethod
+    def _validate_encoding(v: str) -> str:
+        """Проверяет существование кодировки."""
         try:
             codecs.lookup(v)
         except LookupError:
-            raise ValueError
+            raise ValueError(f"Неизвестная кодировка: {v}")
         return v
+
+    if PYDANTIC_V2:
+
+        @field_validator("encoding")
+        @classmethod
+        def encoding_exists(cls, v: str) -> str:
+            return cls._validate_encoding(v)
+
+    else:
+
+        @validator("encoding")
+        def encoding_exists(cls, v: str) -> str:
+            return cls._validate_encoding(v)

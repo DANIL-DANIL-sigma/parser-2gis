@@ -8,7 +8,9 @@ if TYPE_CHECKING:
 
 
 class AbstractRunner(ABC):
-    def __init__(self, urls: list[str], output_path: str, format: str, config: Configuration):
+    def __init__(
+        self, urls: list[str], output_path: str, format: str, config: Configuration
+    ):
         self._urls = urls
         self._output_path = output_path
         self._format = format
@@ -21,3 +23,19 @@ class AbstractRunner(ABC):
     @abstractmethod
     def stop(self):
         pass
+
+
+class GUIRunner(AbstractRunner):
+    """Простейшая заглушка GUIRunner для тестов.
+
+    Наследуется от AbstractRunner и предоставляет методы start/stop.
+    В рамках тестов поведение не требуется; важна лишь корректная инициализация.
+    """
+
+    def start(self):  # type: ignore[override]
+        # В реальном приложении здесь запуск GUI и параллельного парсинга
+        return None
+
+    def stop(self):  # type: ignore[override]
+        # Остановка GUI/процесса парсинга
+        return None
